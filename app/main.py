@@ -1,15 +1,18 @@
+import json
 import logging
-import uuid  # noqa: F401
+import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse  # noqa: F401
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agent.runtime import close_agent, get_agent  # noqa: F401
+from langgraph.types import Command
+
+from app.agent.runtime import close_agent, get_agent
 from app.config import settings
 from app.db import engine, get_session
 from app.rag.generate import generate
@@ -30,15 +33,6 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="ops-copilot", lifespan=lifespan)
 
-# the browser client is a different origin (:3000) than the API (:8000), so the
-# cross-origin fetch needs CORS or it fails with "Failed to fetch"
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.cors_origin_list,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
 # USD per 1M tokens (input, output) — for the live cost estimate in the UI
 _PRICES = {"gpt-4o-mini": (0.15, 0.60), "gpt-4o": (2.50, 10.00)}
 
@@ -54,6 +48,15 @@ def _usage(inp: int, out: int, model: str) -> dict:
         "cost_usd": round(inp / 1e6 * pin + out / 1e6 * pout, 6),
     }
 
+# the browser client is a different origin (:3000) than the API (:8000), so the
+# cross-origin fetch needs CORS or it fails with "Failed to fetch"
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origin_list,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 
 class IngestReq(BaseModel):
     path: str
@@ -67,7 +70,7 @@ class QueryReq(BaseModel):
 
 class ResumeReq(BaseModel):
     thread_id: str
-    decision: str = "approve"  # "approve" or "deny" (C4 in-browser HITL)
+    decision: str = "approve"  # "approve" or "deny"
 
 
 @app.get("/health")
@@ -90,13 +93,70 @@ async def query(req: QueryReq, session: AsyncSession = Depends(get_session)):
     return await generate(req.question, chunks)
 
 
+def _sse(obj: dict) -> str:
+    return f"data: {json.dumps(obj)}\n\n"
+
+
+async def _stream_run(agent, cfg, agent_input):
+    """Stream one agent run (initial or resumed) as typed SSE events. Two stream
+    modes at once: "updates" = the trajectory (which tool, each result),
+    "messages" = the answer tokens. If the run pauses at the write-approval gate,
+    emit an `approval_request` (instead of `done`) so the client can show
+    Approve/Deny."""
+    in_tok = out_tok = 0
+    async for mode, data in agent.astream(
+        agent_input, cfg, stream_mode=["updates", "messages"]
+    ):
+        if mode == "updates":
+            for payload in (data or {}).values():
+                # an interrupt update carries a tuple, not a {messages: ...} dict
+                if not isinstance(payload, dict):
+                    continue
+                for m in payload.get("messages", []):
+                    for call in getattr(m, "tool_calls", None) or []:
+                        yield _sse({"type": "tool_call", "name": call["name"],
+                                    "args": call["args"]})
+                    if m.__class__.__name__ == "ToolMessage":
+                        yield _sse({"type": "tool_result",
+                                    "name": getattr(m, "name", "tool"),
+                                    "content": (m.content or "")[:800]})
+        elif mode == "messages":
+            chunk, _meta = data
+            um = getattr(chunk, "usage_metadata", None)  # rides the final chunk
+            if um:
+                in_tok += um.get("input_tokens", 0)
+                out_tok += um.get("output_tokens", 0)
+            if chunk.__class__.__name__ == "AIMessageChunk" and chunk.content:
+                yield _sse({"type": "token", "content": chunk.content})
+
+    yield _sse(_usage(in_tok, out_tok, settings.chat_model))
+    snap = await agent.aget_state(cfg)
+    if snap.next and snap.tasks and snap.tasks[0].interrupts:
+        # paused before a write — ask the human (payload is what interrupt() got)
+        yield _sse({"type": "approval_request",
+                    "thread_id": cfg["configurable"]["thread_id"],
+                    **snap.tasks[0].interrupts[0].value})
+    else:
+        yield _sse({"type": "done"})
+
+
 @app.post("/agent/stream")
 async def agent_stream(req: QueryReq):
-    # TODO (write together, C4): get_agent(); build cfg with a thread_id; define an
-    # async event_gen() that `async for mode, data in agent.astream(..., cfg,
-    # stream_mode=["updates","messages"])` emits JSON SSE events: "tool_call" and
-    # "tool_result" from the "updates" mode (the trajectory) and "token" from the
-    # "messages" mode (AIMessageChunk content). Accumulate chunk.usage_metadata
-    # (input_tokens/output_tokens) and emit _usage(...) then {"type":"done"} at
-    # the end. Return StreamingResponse(event_gen(), media_type="text/event-stream").
-    raise NotImplementedError("C4: implement agent_stream")
+    agent = await get_agent()
+    thread_id = req.thread_id or str(uuid.uuid4())
+    cfg = {"configurable": {"thread_id": thread_id}}
+    return StreamingResponse(
+        _stream_run(agent, cfg, {"messages": [("user", req.question)]}),
+        media_type="text/event-stream",
+    )
+
+
+@app.post("/agent/resume")
+async def agent_resume(req: ResumeReq):
+    """Resume a paused run after the human decides (approve/deny) on a write."""
+    agent = await get_agent()
+    cfg = {"configurable": {"thread_id": req.thread_id}}
+    return StreamingResponse(
+        _stream_run(agent, cfg, Command(resume=req.decision)),
+        media_type="text/event-stream",
+    )

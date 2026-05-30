@@ -27,9 +27,8 @@ jobs:
       - run: uv run python scripts/fetch_corpus.py # write data/*.md
       - run: uv run python scripts/ingest_all.py # embed + store corpus
       - run: uv run pytest -q # unit + HITL + injection + durable
-      # TODO (write together, C4): add the eval quality gate as the final test step
-      # - run: uv run python -m eval.run_eval --gate   # fail if faithfulness below floor
-  web: # the client must build too
+      - run: uv run python -m eval.run_eval --gate # fail if faithfulness below floor
+  web:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -37,12 +36,10 @@ jobs:
         with: { node-version: "20" }
       - run: npm ci
         working-directory: web
-      - run: npm run build
+      - run: npm run build # typechecks + builds the Next.js client
         working-directory: web
   deploy:
-    # TODO (write together, C4): gate deploy on the test + web jobs so a red build
-    # never ships. Replace the line below with `needs: [test, web]`.
-    needs: [web]
+    needs: [test, web]
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main'
     steps:
