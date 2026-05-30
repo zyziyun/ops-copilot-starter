@@ -1,7 +1,7 @@
 """MCP server 2 — public web search via Tavily, over Streamable HTTP."""
 import os
 
-import httpx  # noqa: F401
+import httpx
 from mcp.server.fastmcp import FastMCP
 
 mcp = FastMCP(
@@ -14,11 +14,20 @@ mcp = FastMCP(
 @mcp.tool()
 async def web_search(query: str, max_results: int = 3) -> list[dict]:
     """Search the public web for the latest fix to an error or symptom."""
-    # TODO (write together, C3): POST to https://api.tavily.com/search with
-    # api_key from SEARCH_API_KEY, query, max_results, using an
-    # httpx.AsyncClient(timeout=10). raise_for_status, then return
-    # [{title, url, content}, ...] from the results.
-    raise NotImplementedError("C3: implement web_search (MCP)")
+    async with httpx.AsyncClient(timeout=10) as client:
+        r = await client.post(
+            "https://api.tavily.com/search",
+            json={
+                "api_key": os.environ["SEARCH_API_KEY"],
+                "query": query,
+                "max_results": max_results,
+            },
+        )
+        r.raise_for_status()
+        return [
+            {"title": h["title"], "url": h["url"], "content": h["content"]}
+            for h in r.json()["results"]
+        ]
 
 
 if __name__ == "__main__":

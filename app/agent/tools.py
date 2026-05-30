@@ -1,108 +1,156 @@
 """Ops tools, in two layers.
 
-1. Plain async functions that take an ``AsyncSession`` — the real logic and what
-   the unit tests exercise. These are the C3 "write together" bodies.
-2. LangChain ``@tool`` wrappers (starter provided) that open their own session
-   and expose only the business arguments. ToolNode runs these.
+1. Plain async functions that take an ``AsyncSession`` — these carry the real
+   logic and are what the unit tests exercise directly (test_tools.py).
+2. LangChain ``@tool`` wrappers that open their *own* session and expose only
+   the business arguments to the model. ToolNode runs these; the model never
+   sees or supplies a ``session``.
 
-``WRITE_TOOLS`` is the single source of truth for "this needs approval".
+The write tools live behind the human-approval gate in graph.py. ``WRITE_TOOLS``
+is the single source of truth for "this needs approval".
 """
-import os  # noqa: F401
+import os
 
-import httpx  # noqa: F401
+import httpx
 from langchain_core.tools import tool
-from sqlalchemy import text  # noqa: F401
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
-from tenacity import retry, stop_after_attempt, wait_exponential  # noqa: F401
+from tenacity import retry, stop_after_attempt, wait_exponential
 
 from app.db import SessionLocal
-from app.rag.hybrid import hybrid_search  # noqa: F401
+from app.rag.hybrid import hybrid_search
 
 
 # --- internal RAG tool ---
 async def search_runbooks(session: AsyncSession, query: str) -> str:
     """Search internal runbooks and docs for how to handle an ops symptom."""
-    # TODO (write together, C3): hybrid_search(session, query, k=4). If empty,
-    # return "NO_INTERNAL_RESULTS" (signals the agent to try web search);
-    # otherwise join "[source] content[:400]" over the chunks.
-    raise NotImplementedError("C3: implement search_runbooks")
+    chunks = await hybrid_search(session, query, k=4)
+    if not chunks:
+        return "NO_INTERNAL_RESULTS"  # signal the agent to try web search
+    return "\n\n".join(f"[{c.source}] {c.content[:400]}" for c in chunks)
 
 
 # --- read-only ops tools (safe, auto-execute) ---
 async def get_db_connections(session: AsyncSession) -> str:
     """Return current connection count and the max allowed."""
-    # TODO (write together, C3): SELECT count(*) AS used and
-    # current_setting('max_connections')::int AS max FROM pg_stat_activity;
-    # return f"connections: {used}/{max}".
-    raise NotImplementedError("C3: implement get_db_connections")
+    row = (
+        await session.execute(
+            text(
+                "SELECT count(*) AS used, "
+                "current_setting('max_connections')::int AS max FROM pg_stat_activity"
+            )
+        )
+    ).one()
+    return f"connections: {row.used}/{row.max}"
 
 
 async def get_slow_queries(session: AsyncSession) -> str:
     """Return currently active queries running longer than 5 seconds."""
-    # TODO (write together, C3): SELECT pid, now()-query_start AS dur, left(query,80)
-    # FROM pg_stat_activity WHERE state='active' AND now()-query_start >
-    # interval '5 seconds' ORDER BY dur DESC LIMIT 5; format rows or "none".
-    raise NotImplementedError("C3: implement get_slow_queries")
+    rows = (
+        await session.execute(
+            text(
+                "SELECT pid, now()-query_start AS dur, left(query,80) AS q "
+                "FROM pg_stat_activity WHERE state='active' "
+                "AND now()-query_start > interval '5 seconds' ORDER BY dur DESC LIMIT 5"
+            )
+        )
+    ).all()
+    return "\n".join(f"pid={r.pid} dur={r.dur} q={r.q}" for r in rows) or "none"
 
 
-# more read-only inspectors slot in the same way (provided as worked examples)
 async def get_table_sizes(session: AsyncSession) -> str:
     """Return the largest tables by total on-disk size."""
-    rows = (await session.execute(text(
-        "SELECT relname, pg_size_pretty(pg_total_relation_size(relid)) AS size "
-        "FROM pg_catalog.pg_statio_user_tables "
-        "ORDER BY pg_total_relation_size(relid) DESC LIMIT 5"
-    ))).all()
+    rows = (
+        await session.execute(
+            text(
+                "SELECT relname, pg_size_pretty(pg_total_relation_size(relid)) AS size "
+                "FROM pg_catalog.pg_statio_user_tables "
+                "ORDER BY pg_total_relation_size(relid) DESC LIMIT 5"
+            )
+        )
+    ).all()
     return "\n".join(f"{r.relname}: {r.size}" for r in rows) or "no user tables"
 
 
 async def get_locks(session: AsyncSession) -> str:
     """Return current relation-level locks (useful for spotting blocking)."""
-    rows = (await session.execute(text(
-        "SELECT pid, mode, relation::regclass AS rel, granted "
-        "FROM pg_locks WHERE relation IS NOT NULL ORDER BY granted, pid LIMIT 10"
-    ))).all()
-    return "\n".join(
-        f"pid={r.pid} {r.mode} on {r.rel} granted={r.granted}" for r in rows
-    ) or "no locks"
+    rows = (
+        await session.execute(
+            text(
+                "SELECT pid, mode, relation::regclass AS rel, granted "
+                "FROM pg_locks WHERE relation IS NOT NULL "
+                "ORDER BY granted, pid LIMIT 10"
+            )
+        )
+    ).all()
+    return (
+        "\n".join(
+            f"pid={r.pid} {r.mode} on {r.rel} granted={r.granted}" for r in rows
+        )
+        or "no locks"
+    )
 
 
-# --- write tools (require approval) ---
+# --- write tools (require approval, see graph.approval_node) ---
 WRITE_TOOLS = {"terminate_query", "create_ticket", "restart_service"}
 
 
 async def terminate_query(session: AsyncSession, pid: int) -> str:
     """Terminate a stuck backend query by pid. WRITE ACTION."""
-    # TODO (write together, C3): SELECT pg_terminate_backend(:pid); commit;
-    # return f"terminated pid {pid}".
-    raise NotImplementedError("C3: implement terminate_query")
+    await session.execute(
+        text("SELECT pg_terminate_backend(:pid)"), {"pid": pid}
+    )
+    await session.commit()
+    return f"terminated pid {pid}"
 
 
 async def create_ticket(session: AsyncSession, title: str, severity: str) -> str:
     """File an incident ticket. WRITE ACTION."""
-    # TODO (write together, C3): INSERT INTO tickets(title, severity, created_at)
-    # VALUES (:t, :s, now()) RETURNING id; commit; return f"created ticket #{id}".
-    raise NotImplementedError("C3: implement create_ticket")
+    row = (
+        await session.execute(
+            text(
+                "INSERT INTO tickets(title, severity, created_at) "
+                "VALUES (:t, :s, now()) RETURNING id"
+            ),
+            {"t": title, "s": severity},
+        )
+    ).one()
+    await session.commit()
+    return f"created ticket #{row.id}"
 
 
 async def restart_service(session: AsyncSession, service: str) -> str:
-    """Request a restart of an ops service. WRITE ACTION (simulated)."""
-    # TODO (write together, C3): no real orchestrator — return a confirmation
-    # string. The point is that it is a *write* and goes through the gate.
-    raise NotImplementedError("C3: implement restart_service")
+    """Request a restart of an ops service. WRITE ACTION.
+
+    There is no real orchestrator in the course, so this is a simulated action
+    that returns a confirmation string. The point is that it is a *write* and
+    therefore passes through the approval gate like the others.
+    """
+    return f"restart requested for service '{service}'"
 
 
 # --- web search, with a tenacity reliability wrapper (C3 Step 6) ---
+@retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, max=8))
 async def _tavily_search(query: str, max_results: int = 3) -> list[dict]:
-    # TODO (write together, C3): wrap with @retry(stop=stop_after_attempt(3),
-    # wait=wait_exponential(multiplier=1, max=8)); POST to https://api.tavily.com/
-    # search with api_key from SEARCH_API_KEY, query, max_results, 10s timeout;
-    # raise_for_status; return [{title,url,content}, ...].
-    raise NotImplementedError("C3: implement _tavily_search")
+    async with httpx.AsyncClient(timeout=10) as client:
+        r = await client.post(
+            "https://api.tavily.com/search",
+            json={
+                "api_key": os.environ.get("SEARCH_API_KEY", ""),
+                "query": query,
+                "max_results": max_results,
+            },
+        )
+        r.raise_for_status()
+        return [
+            {"title": h["title"], "url": h["url"], "content": h["content"]}
+            for h in r.json()["results"]
+        ]
 
 
 # ---------------------------------------------------------------------------
-# LangChain tool wrappers (starter provided) — each opens its own session.
+# LangChain tool wrappers — these are what the agent binds and ToolNode runs.
+# Each opens its own session; the model only supplies business arguments.
 # ---------------------------------------------------------------------------
 @tool("search_runbooks")
 async def search_runbooks_tool(query: str) -> str:
@@ -168,8 +216,6 @@ async def web_search_tool(query: str) -> str:
     """
     try:
         results = await _tavily_search(query)
-    except NotImplementedError:
-        raise
     except Exception:
         return "WEB_SEARCH_UNAVAILABLE: I could not reach the web; rely on runbooks."
     return "\n\n".join(

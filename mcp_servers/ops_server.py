@@ -1,13 +1,15 @@
 """MCP server 1 — internal ops tools, over Streamable HTTP.
 
-FastMCP turns each ``@mcp.tool()`` function into a tool: function name -> tool
-name, type hints -> input schema, docstring -> description.
+FastMCP turns each ``@mcp.tool()`` function into a tool: the function name
+becomes the tool name, type hints become the input schema, the docstring becomes
+the description. Each tool opens its own DB session and reuses the C2/C3 logic,
+so the agent does not care that these tools live behind MCP.
 """
 import os
 
 from mcp.server.fastmcp import FastMCP
 
-from app.agent.tools import (  # noqa: F401
+from app.agent.tools import (
     get_db_connections,
     get_locks,
     get_slow_queries,
@@ -16,8 +18,8 @@ from app.agent.tools import (  # noqa: F401
 )
 from app.db import SessionLocal
 
-# distinct port from the API (8000) and the search server (8002); host/port go
-# on the constructor, not on run()
+# distinct port from the API (8000) and the search server (8002), so all three
+# can run side by side locally and in compose
 mcp = FastMCP(
     "ops-internal",
     host=os.environ.get("MCP_HOST", "0.0.0.0"),
@@ -28,28 +30,24 @@ mcp = FastMCP(
 @mcp.tool()
 async def search_runbooks_tool(query: str) -> str:
     """Search internal runbooks and docs for an ops symptom."""
-    # TODO (write together, C3): open a SessionLocal() and call the C3
-    # search_runbooks(session, query).
-    raise NotImplementedError("C3: implement search_runbooks_tool (MCP)")
+    async with SessionLocal() as session:
+        return await search_runbooks(session, query)
 
 
 @mcp.tool()
 async def db_connections() -> str:
     """Current Postgres connection count vs max."""
-    # TODO (write together, C3): open a SessionLocal() and call
-    # get_db_connections(session).
-    raise NotImplementedError("C3: implement db_connections (MCP)")
+    async with SessionLocal() as session:
+        return await get_db_connections(session)
 
 
 @mcp.tool()
 async def slow_queries() -> str:
     """Active queries running longer than 5 seconds."""
-    # TODO (write together, C3): open a SessionLocal() and call
-    # get_slow_queries(session).
-    raise NotImplementedError("C3: implement slow_queries (MCP)")
+    async with SessionLocal() as session:
+        return await get_slow_queries(session)
 
 
-# provided worked examples (same shape as the three above)
 @mcp.tool()
 async def table_sizes() -> str:
     """Largest tables by total on-disk size."""

@@ -1,8 +1,9 @@
-"""Durable agent runtime backed by the same Postgres as the data layer."""
-from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver  # noqa: F401
+"""Durable agent runtime: a process-wide agent backed by a persistent psycopg
+connection pool to the same Postgres, so runs survive restarts by thread_id."""
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg_pool import AsyncConnectionPool
 
-from app.agent.graph import build_graph  # noqa: F401
+from app.agent.graph import build_graph
 from app.config import settings
 
 # psycopg-style URL for the checkpointer (plain postgresql://, no +asyncpg)
@@ -15,15 +16,21 @@ _agent = None
 
 
 async def get_agent():
-    # TODO (write together, C3): on first call, open one persistent
-    # AsyncConnectionPool(conninfo=CKPT_URL, kwargs=_CONNECTION_KWARGS) with
-    # `await pool.open(wait=True, timeout=10)` (wait=True so saver.setup() does
-    # not hang on psycopg-pool 3.3+), build an AsyncPostgresSaver(pool), await
-    # saver.setup() once, and cache build_graph(saver) as a module-global
-    # singleton. Return the cached agent.
-    # NOTE: do NOT use AsyncPostgresSaver.from_conn_string(...).setup() — that is
-    # a context manager and would close the connection immediately.
-    raise NotImplementedError("C3: implement get_agent")
+    global _pool, _agent
+    if _agent is None:
+        _pool = AsyncConnectionPool(
+            conninfo=CKPT_URL,
+            max_size=settings.pool_size,
+            open=False,
+            kwargs=_CONNECTION_KWARGS,
+        )
+        # wait=True so connections exist before setup() uses one; without it
+        # psycopg-pool 3.3+ returns early and setup() hangs
+        await _pool.open(wait=True, timeout=10)
+        saver = AsyncPostgresSaver(_pool)
+        await saver.setup()
+        _agent = build_graph(saver)
+    return _agent
 
 
 async def close_agent() -> None:
