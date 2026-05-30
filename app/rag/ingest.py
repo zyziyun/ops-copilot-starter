@@ -1,11 +1,11 @@
 import logging
 from pathlib import Path
 
-from sqlalchemy import delete  # noqa: F401  (used once ingest_file is built)
+from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.clients import embed_texts  # noqa: F401
-from app.models import Chunk  # noqa: F401
+from app.clients import embed_texts
+from app.models import Chunk
 
 log = logging.getLogger(__name__)
 
@@ -17,10 +17,10 @@ def load_text(path: str) -> str:
 
 
 def parse_front_matter(text: str) -> tuple[str, dict]:
-    """Split optional ``--- ... ---`` front-matter off the top.
+    """Split optional ``--- ... ---`` YAML-ish front-matter off the top.
 
     ``source_system`` becomes its own column; any other keys (title, severity,
-    doc_type, url, …) become the chunk's structured ``doc_metadata`` (C2+).
+    doc_type, url, …) become the chunk's structured ``doc_metadata``.
     """
     meta: dict[str, str] = {}
     if text.startswith("---"):
@@ -36,18 +36,56 @@ def parse_front_matter(text: str) -> tuple[str, dict]:
 
 
 def chunk_text(text: str, size: int = 1000, overlap: int = 150) -> list[str]:
-    # TODO (write together, C1): normalize whitespace, then slide a window of
-    # `size` chars across the text advancing by `size - overlap` each step, and
-    # drop empty chunks. Return the list of chunk strings.
-    raise NotImplementedError("C1: implement chunk_text")
+    text = " ".join(text.split())
+    chunks, start = [], 0
+    while start < len(text):
+        chunks.append(text[start : start + size])
+        start += size - overlap
+    return [c for c in chunks if c.strip()]
 
 
 async def ingest_file(session: AsyncSession, path: str) -> int:
-    # TODO (write together, C1): for text/markdown read + parse_front_matter
-    # (pop source_system; the rest is doc_metadata). Build typed units with
-    # `from app.rag.multimodal import build_units` (text chunks + tables + pdf +
-    # image captions), embed every unit's content, then in ONE transaction delete
-    # prior chunks for this source and add_all new Chunk rows (source, chunk_index,
-    # content, embedding, source_system, doc_metadata, modality). Commit; return
-    # the unit count. The delete-then-insert is what makes re-ingest idempotent.
-    raise NotImplementedError("C1: implement ingest_file")
+    # lazy import breaks the ingest <-> multimodal cycle (multimodal reuses
+    # chunk_text from this module)
+    from app.rag.multimodal import build_units
+
+    p = Path(path)
+    if p.suffix.lower() in TEXT_SUFFIXES:
+        body, meta = parse_front_matter(load_text(path))
+    else:
+        body, meta = "", {}  # pdf/image: no front-matter
+    source_system = meta.pop("source_system", "unknown")
+
+    units = await build_units(path, body)
+    if not units:
+        return 0
+
+    embeddings = await embed_texts([u["content"] for u in units])
+    source = p.name
+
+    # idempotency: clear prior chunks for this source before re-inserting
+    await session.execute(delete(Chunk).where(Chunk.source == source))
+
+    session.add_all(
+        [
+            Chunk(
+                source=source,
+                chunk_index=i,
+                content=u["content"],
+                embedding=e,
+                source_system=source_system,
+                doc_metadata=meta,  # structured fields, queryable as JSONB
+                modality=u["modality"],
+            )
+            for i, (u, e) in enumerate(zip(units, embeddings))
+        ]
+    )
+    await session.commit()
+    log.info(
+        "ingested %s (%s): %d units (%s)",
+        source,
+        source_system,
+        len(units),
+        ", ".join(sorted({u["modality"] for u in units})),
+    )
+    return len(units)
