@@ -1,13 +1,30 @@
-import json  # noqa: F401
+import json
 
-from app.clients import aclient  # noqa: F401
-from app.config import settings  # noqa: F401
+from app.clients import aclient
+from app.config import settings
 from app.models import Chunk
 
 
 async def llm_rerank(query: str, chunks: list[Chunk], top_n: int = 5) -> list[Chunk]:
-    # TODO (write together, C2): list the candidates as "[i] content[:300]", ask
-    # the chat model (temperature 0) to return ONLY a JSON array of the top_n best
-    # indices, parse it (strip backticks; fall back to pre-rerank order on parse
-    # failure), and return chunks reordered by those indices, capped at top_n.
-    raise NotImplementedError("C2: implement llm_rerank")
+    listing = "\n".join(f"[{i}] {c.content[:300]}" for i, c in enumerate(chunks))
+    resp = await aclient.chat.completions.create(
+        model=settings.chat_model,
+        temperature=0,
+        messages=[
+            {
+                "role": "user",
+                "content": (
+                    f"Query: {query}\n\nCandidates:\n{listing}\n\n"
+                    f"Return ONLY a JSON array of the {top_n} most relevant candidate "
+                    "indices, best first. Example: [3,0,7,1,9]"
+                ),
+            }
+        ],
+    )
+    raw = resp.choices[0].message.content.strip().strip("`")
+    try:
+        idxs = json.loads(raw)
+    except (ValueError, json.JSONDecodeError):
+        # model wrapped output in prose: fall back to pre-rerank order
+        return chunks[:top_n]
+    return [chunks[i] for i in idxs if isinstance(i, int) and i < len(chunks)][:top_n]

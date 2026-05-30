@@ -1,16 +1,16 @@
 import argparse
 import asyncio
-import json  # noqa: F401  (used by the evaluate loop you build in C2)
+import json
 import sys
 from collections import defaultdict
 from pathlib import Path
 
 from app.clients import aclient
 from app.config import settings
-from app.db import SessionLocal  # noqa: F401
-from app.rag.generate import generate  # noqa: F401
-from app.rag.hybrid import hybrid_search  # noqa: F401
-from app.rag.retrieve import retrieve  # noqa: F401  C1 dense-only baseline
+from app.db import SessionLocal
+from app.rag.generate import generate
+from app.rag.hybrid import hybrid_search
+from app.rag.retrieve import retrieve  # C1 dense-only baseline
 
 GOLDEN = Path(__file__).parent / "golden.jsonl"
 FAITHFULNESS_FLOOR = 0.8
@@ -40,14 +40,38 @@ async def judge_faithfulness(answer: str, context: str) -> float:
 
 
 async def evaluate(retriever_name: str) -> dict:
-    # TODO (write together, C2): load eval/golden.jsonl. For each row, retrieve
-    # with dense `retrieve` or `hybrid_search` (passing row.get("scope") as
-    # source_system for far_leak rows). Count a retrieval hit if any expected
-    # source (string or list) appears in a chunk's source_system. Generate an
-    # answer and score it with judge_faithfulness. Return retriever name,
-    # retrieval_hit_rate, avg_faithfulness, and a hit_rate_by_type breakdown.
-    _ = defaultdict  # used by the per-type breakdown once built
-    raise NotImplementedError("C2: implement the evaluate loop")
+    golden = [json.loads(line) for line in GOLDEN.read_text().splitlines() if line.strip()]
+    hits, faiths = 0, []
+    by_type_hits: dict[str, list[int]] = defaultdict(list)
+    async with SessionLocal() as session:
+        for row in golden:
+            # far_leak rows carry a scope to apply as a hard source filter
+            scope = row.get("scope")
+            if retriever_name == "dense":
+                chunks = await retrieve(session, row["q"], k=5)
+            else:
+                chunks = await hybrid_search(
+                    session, row["q"], k=5, source_system=scope
+                )
+            # expect_source may be a string or a list (near_neighbor)
+            expected = row["expect_source"]
+            expected = expected if isinstance(expected, list) else [expected]
+            hit = any(
+                any(e in (c.source_system or "") for e in expected) for c in chunks
+            )
+            hits += int(hit)
+            by_type_hits[row["type"]].append(int(hit))
+            ans = await generate(row["q"], chunks)
+            ctx = "\n".join(c.content for c in chunks)
+            faiths.append(await judge_faithfulness(ans["answer"], ctx))
+    return {
+        "retriever": retriever_name,
+        "retrieval_hit_rate": round(hits / len(golden), 3),
+        "avg_faithfulness": round(sum(faiths) / len(faiths), 3),
+        "hit_rate_by_type": {
+            t: round(sum(v) / len(v), 3) for t, v in sorted(by_type_hits.items())
+        },
+    }
 
 
 async def main() -> None:

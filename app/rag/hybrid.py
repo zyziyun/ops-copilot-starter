@@ -1,13 +1,13 @@
-import asyncio  # noqa: F401
+import asyncio
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.clients import embed_texts  # noqa: F401
+from app.clients import embed_texts
 from app.models import Chunk
-from app.rag.fusion import rrf_merge  # noqa: F401
-from app.rag.keyword import keyword_search  # noqa: F401
-from app.rag.rerank import llm_rerank  # noqa: F401
+from app.rag.fusion import rrf_merge
+from app.rag.keyword import keyword_search
+from app.rag.rerank import llm_rerank
 
 
 async def _vector_search(session, q_emb, k, source_system=None):
@@ -26,8 +26,16 @@ async def hybrid_search(
     source_system: str | None = None,
     rerank: bool = False,
 ) -> list[Chunk]:
-    # TODO (write together, C2): embed the query once, then run _vector_search
-    # and keyword_search concurrently with asyncio.gather (return_exceptions so a
-    # failed arm degrades to []), merge with rrf_merge, apply the optional
-    # source_system filter on the vector arm, and optionally llm_rerank down to k.
-    raise NotImplementedError("C2: implement hybrid_search")
+    q_emb = (await embed_texts([query]))[0]
+    vec, kw = await asyncio.gather(
+        _vector_search(session, q_emb, fetch_k, source_system),
+        keyword_search(session, query, fetch_k),
+        return_exceptions=True,
+    )
+    # a failed arm degrades to empty rather than killing the whole query
+    vec = vec if isinstance(vec, list) else []
+    kw = kw if isinstance(kw, list) else []
+    fused = rrf_merge([vec, kw], top_n=fetch_k if rerank else k)
+    if rerank and fused:
+        return await llm_rerank(query, fused, top_n=k)
+    return fused[:k]
